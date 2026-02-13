@@ -1,19 +1,19 @@
 import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream';
-import axios from 'axios';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { OpenClawConfig } from 'openclaw/plugin-sdk';
 import { buildChannelConfigSchema } from 'openclaw/plugin-sdk';
-import { maskSensitiveData, cleanupOrphanedTempFiles, retryWithBackoff } from '../utils';
+import { maskSensitiveData, cleanupOrphanedTempFiles } from '../utils';
 import { getDingTalkRuntime } from './runtime';
 import { DingTalkConfigSchema } from './config-schema.js';
 import { registerPeerId, resolveOriginalPeerId } from './peer-id-registry';
 import { ConnectionManager } from './connection-manager';
+import { getAccessToken } from './services/token';
+import { DINGTALK_API, httpGet, httpPost, httpPut, httpRequest, isAxiosError } from './services/http';
 import type {
   DingTalkConfig,
-  TokenInfo,
   DingTalkInboundMessage,
   MessageContent,
   SendMessageOptions,
@@ -39,13 +39,6 @@ function getCurrentTimestamp(): string {
   return new Date().toISOString();
 }
 
-// Access Token cache - keyed by clientId for multi-account support
-interface TokenCache {
-  accessToken: string;
-  expiry: number;
-}
-const accessTokenCache = new Map<string, TokenCache>();
-
 // Global logger reference for use across module methods
 let currentLogger: Logger | undefined;
 
@@ -58,9 +51,6 @@ const activeCardsByTarget = new Map<string, string>();
 
 // Card cache TTL (1 hour)
 const CARD_CACHE_TTL = 60 * 60 * 1000; // 1 hour
-
-// DingTalk API base URL
-const DINGTALK_API = 'https://api.dingtalk.com';
 
 // ============ Message Deduplication ============
 // Prevents duplicate message processing when DingTalk retries delivery
@@ -373,37 +363,6 @@ function resolveAgentWorkspaceDir(cfg: OpenClawConfig, agentId: string): string 
   return path.join(os.homedir(), '.openclaw', `workspace-${id}`);
 }
 
-// Get Access Token with retry logic - uses clientId-based cache for multi-account support
-async function getAccessToken(config: DingTalkConfig, log?: Logger): Promise<string> {
-  const cacheKey = config.clientId;
-  const now = Date.now();
-  const cached = accessTokenCache.get(cacheKey);
-
-  if (cached && cached.expiry > now + 60000) {
-    return cached.accessToken;
-  }
-
-  const token = await retryWithBackoff(
-    async () => {
-      const response = await axios.post<TokenInfo>('https://api.dingtalk.com/v1.0/oauth2/accessToken', {
-        appKey: config.clientId,
-        appSecret: config.clientSecret,
-      });
-
-      // Store in cache with clientId as key
-      accessTokenCache.set(cacheKey, {
-        accessToken: response.data.accessToken,
-        expiry: now + response.data.expireIn * 1000,
-      });
-
-      return response.data.accessToken;
-    },
-    { maxRetries: 3, log }
-  );
-
-  return token;
-}
-
 // Wrapper function to upload media via uploadMediaUtil with getAccessToken bound
 async function uploadMedia(
   config: DingTalkConfig,
@@ -458,7 +417,7 @@ async function sendProactiveTextOrMarkdown(
     payload.userIds = [resolvedTarget];
   }
 
-  const result = await axios({
+  const result = await httpRequest({
     url,
     method: 'POST',
     data: payload,
@@ -489,7 +448,6 @@ async function sendProactiveMedia(
     const resolvedTarget = resolveOriginalPeerId(targetId);
     const isGroup = !isExplicitUser && resolvedTarget.startsWith('cid');
 
-    const DINGTALK_API = 'https://api.dingtalk.com';
     const url = isGroup
       ? `${DINGTALK_API}/v1.0/robot/groupMessages/send`
       : `${DINGTALK_API}/v1.0/robot/oToMessages/batchSend`;
@@ -533,7 +491,7 @@ async function sendProactiveMedia(
       `[DingTalk] Sending proactive ${mediaType} message to ${isGroup ? 'group' : 'user'} ${resolvedTarget}`
     );
 
-    const result = await axios({
+    const result = await httpRequest({
       url,
       method: 'POST',
       data: payload,
@@ -544,7 +502,7 @@ async function sendProactiveMedia(
     return { ok: true, data: result.data, messageId };
   } catch (err: any) {
     log?.error?.(`[DingTalk] Failed to send proactive media: ${err.message}`);
-    if (axios.isAxiosError(err) && err.response) {
+    if (isAxiosError(err) && err.response) {
       log?.error?.(`[DingTalk] Response: ${JSON.stringify(err.response.data)}`);
     }
     return { ok: false, error: err.message };
@@ -583,7 +541,7 @@ async function downloadMedia(
   }
   try {
     const token = await getAccessToken(config, log);
-    const response = await axios.post(
+    const response = await httpPost(
       'https://api.dingtalk.com/v1.0/robot/messageFiles/download',
       { downloadCode, robotCode: config.robotCode },
       { headers: { 'x-acs-dingtalk-access-token': token } }
@@ -595,7 +553,7 @@ async function downloadMedia(
       log?.error?.(`[DingTalk] downloadMedia missing downloadUrl. payload=${payloadDetail ?? 'unknown'}`);
       return null;
     }
-    const mediaResponse = await axios.get(downloadUrl, { responseType: 'arraybuffer' });
+    const mediaResponse = await httpGet(downloadUrl, { responseType: 'arraybuffer' });
     const contentType = mediaResponse.headers['content-type'] || 'application/octet-stream';
     const buffer = Buffer.from(mediaResponse.data as ArrayBuffer);
 
@@ -613,7 +571,7 @@ async function downloadMedia(
     return { path: mediaPath, mimeType: contentType };
   } catch (err: any) {
     if (log?.error) {
-      if (axios.isAxiosError(err)) {
+      if (isAxiosError(err)) {
         const status = err.response?.status;
         const statusText = err.response?.statusText;
         const dataDetail = formatAxiosErrorData(err.response?.data);
@@ -719,7 +677,7 @@ async function sendBySession(
       }
 
       if (body) {
-        const result = await axios({
+        const result = await httpRequest({
           url: sessionWebhook,
           method: 'POST',
           data: body,
@@ -746,7 +704,7 @@ async function sendBySession(
 
   if (options.atUserId) body.at = { atUserIds: [options.atUserId], isAtAll: false };
 
-  const result = await axios({
+  const result = await httpRequest({
     url: sessionWebhook,
     method: 'POST',
     data: body,
@@ -813,7 +771,7 @@ async function createAICard(
     log?.debug?.(
       `[DingTalk][AICard] POST /v1.0/card/instances/createAndDeliver body=${JSON.stringify(createAndDeliverBody)}`
     );
-    const resp = await axios.post(`${DINGTALK_API}/v1.0/card/instances/createAndDeliver`, createAndDeliverBody, {
+    const resp = await httpPost(`${DINGTALK_API}/v1.0/card/instances/createAndDeliver`, createAndDeliverBody, {
       headers: { 'x-acs-dingtalk-access-token': token, 'Content-Type': 'application/json' },
     });
     log?.debug?.(
@@ -894,7 +852,7 @@ async function streamAICard(
   );
 
   try {
-    const streamResp = await axios.put(`${DINGTALK_API}/v1.0/card/streaming`, streamBody, {
+    const streamResp = await httpPut(`${DINGTALK_API}/v1.0/card/streaming`, streamBody, {
       headers: { 'x-acs-dingtalk-access-token': card.accessToken, 'Content-Type': 'application/json' },
     });
     log?.debug?.(
@@ -950,7 +908,7 @@ async function streamAICard(
       try {
         card.accessToken = await getAccessToken(card.config, log);
         // Retry the streaming request with refreshed token
-        const retryResp = await axios.put(`${DINGTALK_API}/v1.0/card/streaming`, streamBody, {
+        const retryResp = await httpPut(`${DINGTALK_API}/v1.0/card/streaming`, streamBody, {
           headers: { 'x-acs-dingtalk-access-token': card.accessToken, 'Content-Type': 'application/json' },
         });
         log?.debug?.(`[DingTalk][AICard] Retry after token refresh succeeded: status=${retryResp.status}`);
